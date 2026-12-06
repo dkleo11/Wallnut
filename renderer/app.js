@@ -5,6 +5,7 @@ import { useState, useEffect, useRef } from './vendor/hooks.mjs';
 import { render } from './vendor/preact.mjs';
 import { S, useStore, boot, wireEvents, toast, setPage, call, saveSettings, applyTheme, setTheme } from './store.js';
 import * as client from './client.js';
+import { tr } from './i18n.js';
 
 import Home from './pages/home.js';
 import { createTrafficSampler, isRejectedRoute } from './topbar-traffic.mjs';
@@ -315,6 +316,27 @@ function connectionInfo() {
   return { pending: false, node: name, sub: same ? '' : source, text: source && !same ? `${source} / ${name}` : name };
 }
 
+/* 左下角提示：发现新版本时在「已连接」上方亮一行，点开 Release 页；右侧 ✕ 忽略这个版本 */
+function UpdateHint() {
+  const u = S.update || {};
+  if (!u.hasUpdate || !u.latest) return null;
+  const open = () => { if (u.url) call('app:openExternal', u.url); };
+  const dismiss = (e) => {
+    if (e) { e.preventDefault(); e.stopPropagation(); }
+    call('app:updateDismiss', { version: u.latest });
+  };
+  return html`<div class="update-hint" role="button" tabIndex=${0}
+    title=${tr('新版本') + ' ' + u.latest}
+    onClick=${open}
+    onKeyDown=${(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } }}>
+    <${Icon} name="download" cls="ico-14" />
+    <span class="uh-txt">新版本 ${u.latest}</span>
+    <span class="uh-x" role="button" title="忽略此版本" aria-label="忽略此版本" onClick=${dismiss}>
+      <${Icon} name="x" cls="ico-12" />
+    </span>
+  </div>`;
+}
+
 function Rail() {
   const [collapsed, setCollapsed] = useState(() => {
     try { return localStorage.getItem('wallnut.rail') === '1'; } catch (_) { return false; }
@@ -354,6 +376,7 @@ function Rail() {
     </nav>
 
     <div class="rail-foot">
+      <${UpdateHint} />
       <button class="conn-pill" title=${conn.pending ? '连接（启动内核）' : conn.text + ' · 断开（停止内核）'}
         onClick=${async () => {
           if (S.core.running) { await call('core:stop'); toast('内核已停止', 'info'); }

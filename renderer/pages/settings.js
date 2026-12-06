@@ -2,7 +2,7 @@
 
 import { html, Icon, Button, Switch, Seg, PageHead, Tag, Input, Modal, Spinner, fmtDuration, timeAgo, useStore, useState, useEffect } from '../ui.js';
 import { S, call, invoke, toast, saveSettings, setTheme, refreshSys } from '../store.js';
-import { LANGUAGES, setLanguage } from '../i18n.js';
+import { LANGUAGES, setLanguage, tr } from '../i18n.js';
 
 function Row({ label, note, children }) {
   return html`<div class="set-row">
@@ -70,6 +70,23 @@ export default function Settings() {
   const autoSw = st.autoSwitch || {};
   const setAuto = (patch) => saveSettings({ autoSwitch: { ...autoSw, ...patch } }, { silent: true });
   const setDns = (patch) => saveSettings({ dns: { ...dns, ...patch } }, { silent: true });
+
+  /* 版本更新：和左下角提示共用主进程缓存，手动检查强制联网一次 */
+  const upd = S.update || {};
+  const checkUpdate = async () => {
+    const r = await call('app:updateCheck', { force: true });
+    if (!r) return;
+    if (r.hasUpdate) toast(`发现新版本 ${r.latest}`, 'ok', 4200);
+    else if (r.latest && r.dismissed === r.latest) toast(`${r.latest} 已忽略`, 'info');
+    else if (r.error) toast('检查更新失败：' + r.error, 'error', 5200);
+    else toast('已是最新版本', 'ok');
+  };
+  const updateDismissed = !!(upd.latest && upd.dismissed === upd.latest);
+  const updateNote = upd.checking ? '检查中…'
+    : upd.hasUpdate ? tr('发现 ') + upd.latest
+    : updateDismissed ? tr('已忽略 ') + upd.latest
+    : upd.error ? '上次检查失败'
+    : upd.checkedAt ? '已是最新版本' : '启动后自动检查';
 
   return html`<div style="display:flex;flex-direction:column;gap:12px;min-height:0">
     <${PageHead} title="设置" sub="改动即时生效">
@@ -296,9 +313,25 @@ export default function Settings() {
         <div class="set-group">
           <div class="set-label">关于</div>
           <div class="set-card">
-            <div class="about-row"><span>Wallnut</span><span class="about-val">0.6.0</span></div>
+            <div class="about-row"><span>Wallnut</span><span class="about-val">0.6.1</span></div>
             <div class="about-row"><span>内核</span><span class="about-val">${S.core.version || 'mihomo'}</span></div>
             <div class="about-row"><span>许可证</span><span class="about-val">GPL-3.0</span></div>
+            <div class="about-row"><span>版本更新</span>
+              <div class="about-act">
+                <span class="about-val">${updateNote}</span>
+                ${upd.hasUpdate
+                  ? html`<button class="about-link" onClick=${() => call('app:openExternal', upd.url)} title="打开下载页">
+                      <${Icon} name="download" />查看
+                    </button>`
+                  : updateDismissed
+                    ? html`<button class="about-link" onClick=${() => call('app:updateDismiss', { version: upd.latest, clear: true })} title="重新在左下角提示这个版本">
+                        <${Icon} name="refresh" />恢复提示
+                      </button>`
+                    : html`<button class="about-link" onClick=${checkUpdate} disabled=${!!upd.checking} title="立即检查有没有新版本">
+                        <${Icon} name="refresh" />${upd.checking ? '检查中…' : '检查更新'}
+                      </button>`}
+              </div>
+            </div>
             <div class="about-row"><span>项目地址</span>
               <a class="about-link" href="https://github.com/dkleo11/Wallnut" title="打开 GitHub 项目主页"
                 onClick=${(e) => { e.preventDefault(); call('app:openExternal', 'https://github.com/dkleo11/Wallnut'); }}>

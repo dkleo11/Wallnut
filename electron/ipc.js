@@ -72,7 +72,7 @@ function regionSummary(state, nodes) {
   });
 }
 
-function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp, trayMgr }) {
+function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp, trayMgr, updater }) {
   const runner = new SpeedTestRunner(new ControllerApi(store.get().settings.controllerPort, store.get().settings.secret));
   let lastTest = null;
 
@@ -132,6 +132,7 @@ function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp,
       },
       lastTest,
       version: app.getVersion(),
+      update: updater ? updater.snapshot() : null,
       portable: process.env.WALLNUT_PORTABLE === '1'
     };
   };
@@ -144,6 +145,10 @@ function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp,
 
   /* ---------------- 应用级 ---------------- */
   ipcMain.handle('app:bootstrap', bootstrap);
+
+  /* 更新检查：结果主进程缓存，界面只读快照；启动自动检查由 main.js 触发 */
+  ipcMain.handle('app:updateCheck', async (_e, { force = true } = {}) => (updater ? updater.check({ force }) : null));
+  ipcMain.handle('app:updateDismiss', async (_e, { version, clear } = {}) => (updater ? updater.dismiss(version, { clear: clear === true }) : null));
 
   ipcMain.handle('app:settings:save', async (_e, patch) => {
     const prev = clone(store.get().settings);

@@ -23,6 +23,7 @@ export const S = {
   logs: [],                 // [{t,stream,line}]
   uiLogs: [],               // 内核 WS /logs
   test: null,               // {scope,regionId,total,done,results[],summary,running}
+  update: { current: '', latest: '', url: '', checkedAt: 0, failedAt: 0, error: '', checking: false, dismissed: '', hasUpdate: false },
   toasts: [],
   page: localStorage.getItem('wallnut.page') || 'home',
   theme: 'light',
@@ -133,6 +134,7 @@ export async function boot() {
       sys: { systemProxy: data.systemProxy || S.sys.systemProxy, elevated: !!data.elevated },
       paths: data.paths || {},
       test: data.lastTest ? { ...data.lastTest, running: false } : null,
+      update: data.update || S.update,
       error: null
     });
     applyTheme((data.state && data.state.ui && data.state.ui.theme) || data.theme, data.state && data.state.ui, data.theme === 'dark');
@@ -209,6 +211,9 @@ export function wireEvents() {
     const to = info.toDelay ? `${info.to} ${info.toDelay}ms` : info.to;
     toast(`节点过慢，已自动切换：${from} → ${to}`, 'ok', 4200);
   });
+
+  /* 更新检查结果（主进程启动时自动查一次，设置页手动检查走同一份快照） */
+  window.wallnut.on('update', (u) => { if (u) set({ update: u }); });
 
   window.wallnut.on('rewrite', (payload) => {
     if (payload && payload.engine) set({ rewrite: payload.engine });

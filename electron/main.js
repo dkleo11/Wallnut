@@ -17,6 +17,7 @@ const { TrayManager } = require('./tray');
 const autostart = require('./autostart');
 const i18n = require('./i18n');
 const { notify, configure: configureNotify } = require('./notify');
+const { UpdateChecker } = require('./update');
 
 const isDev = process.env.WALLNUT_DEV === '1';
 const isSmoke = process.env.WALLNUT_SMOKE === '1';
@@ -62,6 +63,7 @@ let ipcBridge = null;
 let subTimer = null;
 let quitting = false;
 let trayMgr = null;
+let updater = null;
 let notifiedHidden = false;
 const hiddenLaunch = process.argv.includes('--hidden');
 
@@ -398,8 +400,22 @@ function main() {
     }
 
     console.log('[wallnut] core =', require('./paths').coreBinary(), 'exists =', fs.existsSync(require('./paths').coreBinary()));
+    // 更新检查：先用缓存渲染，窗口出来后再联网（主进程负责直连 / 走本机内核兜底）
+    updater = new UpdateChecker({
+      store,
+      currentVersion: app.getVersion(),
+      coreRunning: () => !!(core && core.status === 'running'),
+      proxyPort: () => {
+        try {
+          const p = (core.controllerCoords() || {}).mixedPort;
+          return p || store.get().settings.mixedPort;
+        } catch (_) { return 0; }
+      }
+    });
+    updater.on('change', (snap) => send('update', snap));
     createWindow();
-    ipcBridge = registerIpc({ store, core, rewrite, ca, getWindow: () => win, showWindow, quitApp: () => app.quit(), trayMgr });
+    ipcBridge = registerIpc({ store, core, rewrite, ca, getWindow: () => win, showWindow, quitApp: () => app.quit(), trayMgr, updater });
+    updater.start();
     // 启动后补一次流量（只请求响应头，不影响订阅更新流程）
     setTimeout(() => { ipcBridge.refreshStaleUsage().catch(() => {}); }, 6000);
 

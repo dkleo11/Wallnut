@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md)
 
-![version](https://img.shields.io/badge/version-0.6.0-0A84FF) ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11-34C759) ![core](https://img.shields.io/badge/core-mihomo-5E5CE6)
+![version](https://img.shields.io/badge/version-0.6.1-0A84FF) ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11-34C759) ![core](https://img.shields.io/badge/core-mihomo-5E5CE6)
 
 ---
 
@@ -27,7 +27,7 @@
 
 到仓库的 **Releases** 页面下载最新便携包：
 
-1. 下载 `Wallnut-v0.6.0-portable-win-x64.zip`
+1. 下载 `Wallnut-v0.6.1-portable-win-x64.zip`
 2. 解压到任意目录（不需要安装）
 3. 运行 `Wallnut.exe`
 4. 在界面里添加自己的订阅
@@ -84,6 +84,16 @@ package.json
 ```
 
 ## 更新记录
+
+### 0.6.1 — 2026-12-06
+
+**新增**
+- 启动后自动检查新版本：发现更新时在左下角「已连接」上方显示一行提示，点击打开下载页，也可一键忽略该版本
+- 设置 · 关于新增「版本更新」，显示当前状态与上次检查结果，可随时手动检查
+
+**改进**
+- 检查更新优先直连 GitHub，直连失败时自动借本机内核出口重试，网络受限环境也能检查
+- 自动检查每 30 分钟最多一次，手动检查不受限制；检查失败静默记录，下次启动自动重试
 
 ### 0.6.0 — 2026-11-27
 

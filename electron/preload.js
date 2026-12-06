@@ -7,6 +7,8 @@ const path = require('path');
 const CHANNELS = [
   'app:bootstrap',
   'app:settings:save',
+  'app:updateCheck',
+  'app:updateDismiss',
   'app:openExternal',
   'app:openDataDir',
   'app:openProxySettings',
@@ -80,7 +82,7 @@ const CHANNELS = [
   'mitm:saveHosts'
 ];
 
-const EVENTS = ['state', 'core', 'log', 'test', 'toast', 'navigate', 'rewrite', 'auto:switch'];
+const EVENTS = ['state', 'core', 'log', 'test', 'toast', 'navigate', 'rewrite', 'auto:switch', 'update'];
 
 const api = {
   invoke: (channel, payload) => {

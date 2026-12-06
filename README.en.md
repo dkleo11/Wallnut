@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English**
 
-![version](https://img.shields.io/badge/version-0.6.0-0A84FF) ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11-34C759) ![core](https://img.shields.io/badge/core-mihomo-5E5CE6)
+![version](https://img.shields.io/badge/version-0.6.1-0A84FF) ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11-34C759) ![core](https://img.shields.io/badge/core-mihomo-5E5CE6)
 
 ---
 
@@ -25,9 +25,9 @@
 
 ## Download
 
-Grab `Wallnut-v0.6.0-portable-win-x64.zip` from **Releases**:
+Grab `Wallnut-v0.6.1-portable-win-x64.zip` from **Releases**:
 
-1. Download `Wallnut-v0.6.0-portable-win-x64.zip`
+1. Download `Wallnut-v0.6.1-portable-win-x64.zip`
 2. Unzip anywhere (no install needed)
 3. Run `Wallnut.exe`
 4. Add your own subscription in the app
@@ -84,6 +84,16 @@ package.json
 ```
 
 ## Changelog
+
+### 0.6.1 — 2026-12-06
+
+**Added**
+- Automatic update check on launch: when a newer release exists, a one-line hint appears above the connection pill in the bottom-left; click it to open the download page, or skip that version
+- Settings · About now has an "Updates" row showing status and last check result, with a manual check button
+
+**Improved**
+- Update check tries GitHub directly first, then falls back to the local core's proxy, so it also works on restricted networks
+- Automatic checks run at most once every 30 minutes (manual checks are never throttled); failures are recorded silently and retried on the next launch
 
 ### 0.6.0 — 2026-11-27
 

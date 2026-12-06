@@ -437,6 +437,8 @@ svg { display: block; }
 .about-row { min-height: 52px; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; border-bottom: 1px solid var(--line); font-size: 13px; }
 .about-row:last-child { border-bottom: 0; }
 .about-val { font-size: 12px; color: var(--sub-2); font-weight: 500; }
+.about-act { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.about-act .about-val { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* ---------- 空状态 / 占位 ---------- */
 .empty { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 40px 20px; color: var(--sub); text-align: center; }
@@ -945,6 +947,18 @@ html:not(.dark) .rail { background: linear-gradient(180deg, rgba(255, 255, 255, 
   width: 3px; height: 16px; border-radius: 0 3px 3px 0; background: var(--blue); box-shadow: 0 0 10px rgba(10, 132, 255, .8); }
 
 .rail-foot { flex: none; padding-top: 8px; border-top: 1px solid var(--line); }
+/* 有新版本：紧贴「已连接」上方的一行静默提示，只提示不打扰 */
+.update-hint { display: flex; align-items: center; gap: 7px; width: 100%; height: 32px; margin-bottom: 7px;
+  padding: 0 8px 0 9px; border-radius: 10px; background: var(--blue-tint);
+  border: 1px solid rgba(10, 132, 255, .28); color: var(--t-blue); font-size: 11px; font-weight: 600;
+  cursor: pointer; user-select: none;
+  transition: background .16s var(--ease), border-color .16s var(--ease); }
+.update-hint:hover { background: rgba(10, 132, 255, .22); border-color: rgba(10, 132, 255, .45); }
+.update-hint > .ico { width: 14px; height: 14px; flex: none; }
+.update-hint .uh-txt { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.update-hint .uh-x { display: grid; place-items: center; width: 16px; height: 16px; flex: none;
+  border-radius: 5px; color: var(--sub); }
+.update-hint .uh-x:hover { background: var(--fill-2); color: var(--text); }
 .conn-pill { display: flex; align-items: center; gap: 8px; width: 100%; height: 46px; padding: 0 10px;
   border-radius: 12px; background: var(--fill); border: 1px solid var(--line); text-align: left;
   transition: background .18s var(--ease), border-color .18s var(--ease); }
@@ -971,6 +985,8 @@ html:not(.dark) .rail { background: linear-gradient(180deg, rgba(255, 255, 255, 
 .rail.collapsed .nav-item.active::before { left: -9px; }
 .rail.collapsed .conn-pill { justify-content: center; padding: 0; height: 38px; }
 .rail.collapsed .conn-pill .dot { display: none; }
+.rail.collapsed .update-hint { justify-content: center; padding: 0; }
+.rail.collapsed .update-hint .uh-txt, .rail.collapsed .update-hint .uh-x { display: none; }
 
 /* ---------- 主区 / 顶栏 ---------- */
 .main { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
@@ -1308,6 +1324,8 @@ button:focus-visible, .nav-item:focus-visible, .input:focus-visible,
   .rail .brand, .rail .nav-label, .rail .nav-item .lbl, .rail .conn-txt { display: none; }
   .rail .rail-head { flex-direction: column; gap: 6px; }
   .rail .nav-item { justify-content: center; padding: 0; }
+  .rail .update-hint { justify-content: center; padding: 0; }
+  .rail .update-hint .uh-txt, .rail .update-hint .uh-x { display: none; }
   .capsule.traffic { display: none; }
 }
 
