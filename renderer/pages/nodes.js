@@ -21,6 +21,17 @@ function sourceGroups(nodes) {
   return [...map.values()];
 }
 
+/* 节点分组折叠状态：跨页面切换与重启保留 */
+const COLLAPSED_KEY = 'wallnut.nodeCollapsed';
+function loadCollapsed() {
+  try { return JSON.parse(localStorage.getItem(COLLAPSED_KEY) || '{}') || {}; } catch (_) { return {}; }
+}
+function toggleCollapsed(id) {
+  const next = { ...loadCollapsed(), [id]: !loadCollapsed()[id] };
+  try { localStorage.setItem(COLLAPSED_KEY, JSON.stringify(next)); } catch (_) {}
+  return next;
+}
+
 export default function Nodes() {
   const s = useStore();
   const [query, setQuery] = useState('');
@@ -28,7 +39,7 @@ export default function Nodes() {
   const [sortDelay, setSortDelay] = useState(false);
   const [localDelay, setLocalDelay] = useState({});
   const [testing, setTesting] = useState({});
-  const [collapsed, setCollapsed] = useState({});
+  const [collapsed, setCollapsed] = useState(loadCollapsed());
 
   const mainGroup = (S.state && S.state.settings.defaultTarget) || '主策略';
   const dmap = { ...delayMap(), ...localDelay };
@@ -141,7 +152,7 @@ export default function Nodes() {
               ? html`<div class="np-empty">没有匹配的节点，换一个搜索词或地区试试。</div>`
               : groups.map((g) => html`<div class="np-group" key=${g.id}>
                   <div class="grouphead">
-                    <button class="gh-left" onClick=${() => setCollapsed((c) => ({ ...c, [g.id]: !c[g.id] }))} style="background:none">
+                    <button class="gh-left" onClick=${() => setCollapsed(toggleCollapsed(g.id))} style="background:none">
                       <${Icon} name="chev" style=${collapsed[g.id] ? 'transform:rotate(-90deg);transition:transform .15s' : 'transition:transform .15s'} />
                       <${Icon} name="server" />
                       <span class="gh-name">${g.name}</span>
