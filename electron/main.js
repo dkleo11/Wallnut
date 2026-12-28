@@ -9,8 +9,7 @@ const fs = require('fs');
 const Store = require('./store').Store;
 const { CoreManager } = require('./core/manager');
 const { registerIpc, publicState, nodeList, regionSummary, updateDueSubscriptions } = require('./ipc');
-const { setSystemProxy, readProxyState } = require('./net/system-proxy');
-const { pickProxyPort } = require('./net/proxy-port');
+const { setSystemProxy, releaseSystemProxy, syncSystemProxy, setProxyPortResolver } = require('./net/system-proxy');
 const { createCrashGuard } = require('./core/crash-guard');
 const { sleep } = require('./util');
 const { TrayManager } = require('./tray');
@@ -62,6 +61,7 @@ let ca = null;
 let ipcBridge = null;
 let subTimer = null;
 let quitting = false;
+let onCoreCrash = null;
 let trayMgr = null;
 let updater = null;
 let notifiedHidden = false;
@@ -228,12 +228,7 @@ function createWindow() {
           if (process.env.WALLNUT_SMOKE_TRAY) {
             console.log('[tray status]', await evalJs(`window.wallnut.invoke('app:autostartStatus').then(r=>JSON.stringify(r)).catch(e=>'ERR '+e.message)`, 3000));
             console.log('[notify test]', await evalJs(`window.wallnut.invoke('app:notifyTest').then(r=>JSON.stringify(r)).catch(e=>'ERR '+e.message)`, 3000));
-            console.log('[autostart on]', await evalJs(`window.wallnut.invoke('app:autostart',{enable:true}).then(r=>JSON.stringify(r)).catch(e=>'ERR '+e.message)`, 4000));
-            await sleep(600);
-            console.log('[autostart after on]', await evalJs(`window.wallnut.invoke('app:autostartStatus').then(r=>JSON.stringify(r)).catch(e=>'ERR '+e.message)`, 3000));
-            console.log('[autostart off]', await evalJs(`window.wallnut.invoke('app:autostart',{enable:false}).then(r=>JSON.stringify(r)).catch(e=>'ERR '+e.message)`, 4000));
-            await sleep(600);
-            console.log('[autostart after off]', await evalJs(`window.wallnut.invoke('app:autostartStatus').then(r=>JSON.stringify(r)).catch(e=>'ERR '+e.message)`, 3000));
+            console.log('[wallnut] smoke mode: skip autostart registry writes');
           }
           if (process.env.WALLNUT_SMOKE_CLOSE) {
             win.close();
@@ -346,6 +341,26 @@ function main() {
     if (['light', 'dark', 'system'].includes(ui.theme)) nativeTheme.themeSource = ui.theme;
 
     core = new CoreManager(store);
+    // 在代理写入队列里取实际监听端口，拒绝尚未就绪时 IPC 传入的配置回退值。
+    setProxyPortResolver(() => {
+      if (quitting || !core.snapshot().running) return null;
+      const rw = rewrite && rewrite.snapshot();
+      return rw && rw.running && store.get().settings.rewriteEnabled ? rw.port : core.controllerCoords().mixedPort;
+    });
+    const proxyError = (message) => {
+      console.error('[wallnut]', message);
+      send('toast', { kind: 'error', message });
+      notify({ title: 'Wallnut', body: message });
+    };
+    onCoreCrash = createCrashGuard({
+      store, core, releaseSystemProxy,
+      onError: (error) => proxyError('系统代理释放失败：' + error),
+      onFix: () => {
+        try { if (ipcBridge) ipcBridge.broadcastState(); } catch (_) {}
+        notify({ title: 'Wallnut 内核异常退出', body: '已恢复原系统代理设置，请打开主界面查看内核日志。' });
+        send('toast', { kind: 'warn', message: '内核未恢复，已还原系统代理设置' });
+      }
+    });
     core.on('status', (st) => {
       send('core', st);
       if (trayMgr) trayMgr.refresh(true);
@@ -354,19 +369,20 @@ function main() {
       } else if (st.running && !global.__wallnutLoggedRunning) {
         global.__wallnutLoggedRunning = true;
       }
-    });
-    // 内核意外退出（非主动停止）时，若系统代理指向重写端口而内核又没自动重启回来，就自动关闭系统代理。
-    const onCoreCrash = createCrashGuard({
-      store, core,
-      getRewrite: () => rewrite,
-      setSystemProxy,
-      onFix: () => {
-        try { if (ipcBridge) ipcBridge.broadcastState(); } catch (_) {}
-        notify({ title: 'Wallnut 内核异常退出', body: '系统代理已自动关闭（重写引擎没有上游），请打开主界面查看内核日志。' });
-        try { send('toast', { kind: 'warn', message: '内核异常退出，系统代理已自动关闭（重写没有上游）' }); } catch (_) {}
+      if (isSmoke || quitting) return;
+      if (st.running) {
+        onCoreCrash.cancel();
+        syncSystemProxy().then((r) => {
+          if (quitting) return;
+          if (!r.ok) proxyError('系统代理端口同步失败：' + r.error);
+          if (r.lost) store.update((d) => { d.settings.systemProxy = false; });
+        });
+      } else if (st.status === 'error' || st.status === 'idle') {
+        // restart 也会短暂进入 idle；只在宽限期后仍未恢复时处理。
+        onCoreCrash();
       }
     });
-    core.on('crash', () => onCoreCrash());
+    core.on('crash', () => { if (!isSmoke && !quitting) onCoreCrash(); });
     core.on('log', (l) => {
       send('log', l);
       if (l && l.line && l.line.includes('连续崩溃')) {
@@ -414,7 +430,7 @@ function main() {
     });
     updater.on('change', (snap) => send('update', snap));
     createWindow();
-    ipcBridge = registerIpc({ store, core, rewrite, ca, getWindow: () => win, showWindow, quitApp: () => app.quit(), trayMgr, updater });
+    ipcBridge = registerIpc({ store, core, rewrite, ca, getWindow: () => win, showWindow, quitApp: requestQuit, trayMgr, updater });
     updater.start();
     // 启动后补一次流量（只请求响应头，不影响订阅更新流程）
     setTimeout(() => { ipcBridge.refreshStaleUsage().catch(() => {}); }, 6000);
@@ -427,7 +443,7 @@ function main() {
     });
     trayMgr = new TrayManager({
       store, core, rewrite, getWindow: () => win, showWindow,
-      quit: () => { quitting = true; app.quit(); }
+      quit: requestQuit
     });
     trayMgr.init();
 
@@ -486,53 +502,106 @@ function main() {
         notify({ title: 'Wallnut 内核启动失败', body: r.error || '请打开主界面查看日志' });
       }
     }
+    if (quitting) return;
     if (!isSmoke && store.get().settings.rewriteEnabled) {
       const r = await rewrite.start();
       if (!r.ok) send('toast', { kind: 'error', message: '重写引擎启动失败：' + (r.error || '未知错误') });
-      // 重写只收得到系统代理过来的流量：启动时补开系统代理（TUN 保持不动）。
-      // 但内核没起来时重写没有上游，开了系统代理等于让所有程序连不上，所以这种情况只提示、不动注册表。
-      else if (!store.get().settings.systemProxy) {
-        if (core.snapshot().running) store.update((d) => { d.settings.systemProxy = true; });
-        else send('toast', { kind: 'warn', message: '重写已启用，但内核未运行：未自动开启系统代理（重写没有上游）' });
-      }
     }
-    if (!isSmoke && store.get().settings.systemProxy) {
-      // 与 ipc / 托盘共用同一套端口判断：重写在跑就指向重写端口。
-      await setSystemProxy(true, { port: pickProxyPort({ store, core, rewrite }) });
-    } else if (!isSmoke) {
-      // 对账：settings 说系统代理没开，但注册表可能残留着上次异常退出（被强杀/崩溃，before-quit 没跑到）
-      // 时写的代理设置——那个端口可能已经没人监听，不清掉的话所有走系统代理的程序都会报代理错误。
-      try {
-        const cur = await readProxyState();
-        if (cur.enabled) await setSystemProxy(false, { port: store.get().settings.mixedPort });
-      } catch (_) {}
+    if (quitting) return;
+    if (!isSmoke && (store.get().settings.systemProxy || (store.get().settings.rewriteEnabled && rewrite.snapshot().running))) {
+      // 启动时不接管已有的外部代理，也不根据配置猜测上次进程的所有权。
+      let active = false;
+      if (core.snapshot().running) {
+        const r = await setSystemProxy(true, { startup: true });
+        if (quitting) return;
+        active = r.ok && !r.skipped;
+        if (!r.ok) proxyError('系统代理启动失败：' + r.error);
+        else if (r.skipped) send('toast', { kind: 'warn', message: '已有系统代理，未自动接管' });
+      } else {
+        send('toast', { kind: 'warn', message: '内核未运行，未自动开启系统代理' });
+      }
+      if (store.get().settings.systemProxy !== active) store.update((d) => { d.settings.systemProxy = active; });
     }
 
     // 订阅自动更新巡检
-    subTimer = setInterval(() => { autoUpdateSubscriptions(); }, 10 * 60 * 1000);
+    startSubTimer();
   });
+
+  function startSubTimer() {
+    if (ipcBridge && !subTimer && !quitting) {
+      subTimer = setInterval(() => { autoUpdateSubscriptions(); }, 10 * 60 * 1000);
+    }
+  }
+
+  // 仅用户在警告后明确再次选择退出才允许带故障退出；关窗和重入不算确认。
+  let warnedUntil = 0;
+  let confirmedQuit = false;
+  function requestQuit() {
+    if (quitting) return;
+    confirmedQuit = Date.now() < warnedUntil;
+    app.quit();
+  }
 
   app.on('window-all-closed', () => {
     // 关闭窗口即退出（closeToTray 为 true 时窗口只是隐藏）
-    if (process.platform !== 'darwin') app.quit();
+    if (!quitting && process.platform !== 'darwin') app.quit();
   });
 
   app.on('before-quit', async (e) => {
+    // 连续退出也必须拦截，只有首个请求完成清理后才能直接 exit。
+    e.preventDefault();
     if (quitting) return;
     quitting = true;
-    e.preventDefault();
-    try { if (subTimer) { clearInterval(subTimer); subTimer = null; } } catch (_) {}
-    try {
-      await setSystemProxy(false, { port: store.get().settings.mixedPort });
-      // 退出时代理已经关掉，settings 也要同步置 false：否则下次启动会照着旧值把系统代理又开回来，
-      // 表现为「明明关了重写、重启后又变成系统代理接管」。
-      store.update((d) => { d.settings.systemProxy = false; });
-    } catch (_) {}
+    const confirmed = confirmedQuit;
+    confirmedQuit = false;
+    if (onCoreCrash) onCoreCrash.cancel();
+    if (subTimer) { clearInterval(subTimer); subTimer = null; }
+    if (!isSmoke) {
+      // quitting 已通过端口解析器阻止新接管。shutdown 会永久锁住代理队列，不能用于可取消的退出。
+      let released = false;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt) await sleep(300);
+        try {
+          const r = await releaseSystemProxy();
+          if (r.ok) { released = true; break; } // 未持有或已由外部接管也可正常退出
+          console.error('[wallnut] 系统代理释放失败：', r.error);
+        } catch (err) { console.error('[wallnut] proxy cleanup:', err); }
+      }
+      if (!released) {
+        const serving = (core && core.snapshot().running) || (rewrite && rewrite.snapshot().running);
+        if (serving && !confirmed) {
+          quitting = false;
+          startSubTimer();
+          if (onCoreCrash && !core.snapshot().running) onCoreCrash();
+          warnedUntil = Date.now() + 60000;
+          const message = '系统代理释放失败，已取消退出。请检查系统代理后再退出。1 分钟内再次选择“退出”时，若仍失败将强制退出，可能断网。';
+          const notice = notify({ title: 'Wallnut', body: message });
+          try {
+            if (!notice.ok && (!win || win.isDestroyed())) showWindow();
+            const target = win;
+            if (target && !target.isDestroyed() && !target.webContents.isDestroyed()) {
+              const warn = () => {
+                if (quitting || win !== target || target.isDestroyed() || target.webContents.isDestroyed()) return;
+                if (!notice.ok) showWindow(); // --hidden 启动时，新建窗口加载后仍可能隐藏
+                send('toast', { kind: 'error', message });
+              };
+              if (target.webContents.isLoading()) target.webContents.once('did-finish-load', warn);
+              else warn();
+            }
+          } catch (err) { console.error('[wallnut] quit warning:', err); }
+          return;
+        }
+        notify({ title: 'Wallnut', body: '系统代理释放失败，即将退出，请手动检查系统代理设置。' });
+      } else {
+        try {
+          if (store && store.get().settings.systemProxy) store.update((d) => { d.settings.systemProxy = false; });
+        } catch (err) { console.error('[wallnut] proxy cleanup:', err); }
+      }
+    }
     try { if (rewrite) await rewrite.stop(); } catch (_) {}
-    try { await core.stop(); } catch (_) {}
+    try { if (core) await core.stop(); } catch (_) {}
     try { trayMgr && trayMgr.destroy(); } catch (_) {}
-    store.saveNow();
-    app.exit(0);
+    try { if (store) store.saveNow(); } finally { app.exit(0); }
   });
 
   app.on('activate', () => showWindow());

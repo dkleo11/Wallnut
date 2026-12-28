@@ -12,7 +12,7 @@ const { parseUserInfo, parseInfoNodes, mergeUsage, describe: describeUsage } = r
 const { parseRewriteText } = require('./rewrite/remote');
 const { SpeedTestRunner } = require('./core/speedtest');
 const { detectRegion, allPresets, regionFlag } = require('./regions');
-const { setSystemProxy, readProxyState, isElevated, openProxySettings } = require('./net/system-proxy');
+const { setSystemProxy, releaseSystemProxy, syncSystemProxy, readProxyState, isElevated, openProxySettings } = require('./net/system-proxy');
 const { pickProxyPort } = require('./net/proxy-port');
 const { uid, mergeDeep, sanitizeProxyName, clone } = require('./util');
 const autostart = require('./autostart');
@@ -150,9 +150,100 @@ function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp,
   ipcMain.handle('app:updateCheck', async (_e, { force = true } = {}) => (updater ? updater.check({ force }) : null));
   ipcMain.handle('app:updateDismiss', async (_e, { version, clear } = {}) => (updater ? updater.dismiss(version, { clear: clear === true }) : null));
 
-  ipcMain.handle('app:settings:save', async (_e, patch) => {
+  // 同一轮释放、停监听和提交开关之间，不能插入另一个 IPC 接管请求。
+  let switchQueue = Promise.resolve();
+  const handleSwitch = (channel, handler) => ipcMain.handle(channel, (...args) => {
+    switchQueue = switchQueue.then(() => handler(...args)).catch((err) => ({ ok: false, error: err.message }));
+    return switchQueue;
+  });
+  const releaseProxy = async () => {
+    const sp = await releaseSystemProxy({ port: effectiveProxyPort() });
+    if (!sp.ok) return { ok: false, error: '系统代理释放失败：' + (sp.error || '未知错误') };
+    return { ok: true, proxyChange: sp.skipped ? null : 'off', skipped: !!sp.skipped };
+  };
+  const stopRewrite = async () => {
+    // _onStoreChange 会因禁用或端口变更自行关监听，故释放成功前不能提交这些设置。
+    const sp = await releaseProxy();
+    if (!sp.ok) return sp;
+    let r;
+    try { r = await rewrite.stop(); }
+    catch (err) { r = { ok: false, error: err.message }; }
+    const running = rewrite.snapshot().running;
+    store.update((d) => {
+      d.settings.systemProxy = false;
+      d.settings.rewriteEnabled = running;
+    });
+    if (!r.ok || running) return { ok: false, error: '重写引擎：' + (r.error || '停止失败') };
+    return { ...r, ...sp };
+  };
+  const startRewrite = async (keepExternal = false) => {
+    if (!store.get().settings.rewriteEnabled) store.update((d) => { d.settings.rewriteEnabled = true; });
+    let r;
+    try { r = await rewrite.start(); }
+    catch (err) { r = { ok: false, error: err.message }; }
+    const running = rewrite.snapshot().running;
+    if (!r.ok || !running) {
+      store.update((d) => { d.settings.rewriteEnabled = running; });
+      return { ok: false, error: '重写引擎：' + (r.error || '启动失败') };
+    }
+    if (!core.snapshot().running) {
+      return { ...r, ok: false, error: '重写已启动，但内核未运行，未自动开启系统代理' };
+    }
+    if (keepExternal) return { ...r, skipped: true, proxyChange: null };
+    const owned = store.get().settings.systemProxy;
+    const options = { port: effectiveProxyPort() };
+    const sp = owned ? await syncSystemProxy(options) : await setSystemProxy(true, options);
+    if (!sp.ok || sp.skipped) {
+      // 监听仍然有效；代理写入失败不能宣称已接管，也不能先关可能正在使用的监听。
+      if (sp.skipped) store.update((d) => { d.settings.systemProxy = false; });
+      return { ...r, ok: false, error: '重写已启动，但系统代理未切换：' + (sp.error || '已由其他程序接管') };
+    }
+    if (!owned) store.update((d) => { d.settings.systemProxy = true; });
+    return { ...r, proxyChange: owned ? null : 'on' };
+  };
+  const applySettings = async (previousTun, tunChanged) => {
+    let applied;
+    try {
+      applied = await core.apply();
+      if (!applied || !applied.ok) throw new Error((applied && applied.error) || '内核配置应用失败');
+      if (tunChanged && applied.reloaded === false && !applied.restarted && core.snapshot().running) {
+        const r = await core.restart();
+        if (!r || !r.ok) throw new Error((r && r.error) || '内核重启失败');
+        applied = { ...applied, restarted: true };
+      }
+      if (applied.restarted) refreshApi();
+      return { ok: true, applied };
+    } catch (err) {
+      if (tunChanged) {
+        store.update((d) => { d.settings.tunEnabled = previousTun; });
+        broadcastState();
+      }
+      return { ok: false, error: err.message, applied };
+    }
+  };
+
+  handleSwitch('app:settings:save', async (_e, patch) => {
     const prev = clone(store.get().settings);
-    store.update((d) => { d.settings = mergeDeep(d.settings, patch || {}); });
+    const has = (k) => patch && Object.prototype.hasOwnProperty.call(patch, k);
+    const next = mergeDeep(clone(prev), patch || {});
+    // 保存同值不切代理；监听状态与目标不符时仍可重试或纠正。
+    const engine = rewrite && (has('rewriteEnabled') || (has('rewritePort') && next.rewriteEnabled)) && rewrite.snapshot();
+    const moveListener = engine && next.rewriteEnabled && engine.running &&
+      (Number(engine.port) || Number(prev.rewritePort) || 8890) !== (Number(next.rewritePort) || 8890);
+    const changeRewrite = engine && (moveListener || engine.running !== !!next.rewriteEnabled ||
+      (next.rewriteEnabled && !prev.rewriteEnabled));
+    let proxyChange = null, tunAutoEnabled = false, tunNeedsAdminFlag = false;
+    if (changeRewrite && (!next.rewriteEnabled || moveListener)) {
+      const stopped = await stopRewrite();
+      if (!stopped.ok) { broadcastState(); await broadcastRewrite(); return stopped; }
+      proxyChange = stopped.proxyChange;
+    }
+    store.update((d) => {
+      const systemProxy = d.settings.systemProxy;
+      d.settings = mergeDeep(d.settings, patch || {});
+      // 接管状态只由系统代理操作的实际结果决定，不能由旧设置快照覆盖。
+      d.settings.systemProxy = systemProxy;
+    });
     // 自动切换的开关/间隔/阈值改动即时生效
     try { if (core.autoSwitcher) core.autoSwitcher.reconfigure(); } catch (_) {}
     if (patch && Object.prototype.hasOwnProperty.call(patch, 'language')) {
@@ -164,66 +255,19 @@ function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp,
       const r = autostart.apply(patch.launchAtLogin === true);
       if (!r.ok) return { ok: false, error: '开机自启动设置失败：' + (r.error || '未知错误') };
     }
-    // 重写引擎只收得到「系统代理指向它」的流量。顺序很关键：
-    //   开：先拉引擎（8890 开始监听）再把系统代理指过来；
-    //   关：先把系统代理从 8890 挪回 mihomo 的混合端口，再停引擎。
-    // 反过来的话会有「8890 已关闭、注册表还指着它」的窗口，浏览器正好此时发请求就会报代理错误——
-    // 系统代理关闭也要走这一步（ProxyEnable=0 也是"先挪后停"）。
-    let proxyChange = null, tunAutoEnabled = false, tunNeedsAdminFlag = false;
-    const mixedPortNow = () => {
-      try { return Number(core.controllerCoords().mixedPort) || Number(store.get().settings.mixedPort) || 7890; }
-      catch (_) { return Number(store.get().settings.mixedPort) || 7890; }
-    };
-    if (rewrite && patch && ['rewriteEnabled', 'rewritePort'].some((k) => Object.prototype.hasOwnProperty.call(patch, k))) {
-      if (store.get().settings.rewriteEnabled) {
-        const r = await rewrite.start();
-        if (!r.ok) {
-          // 引擎没起来（端口被占/权限等）：系统代理若还指着重写端口，立刻挪回混合端口，
-          // 否则整台机器的系统代理都指向一个没有监听者的端口，所有走系统代理的程序都会报代理错误。
-          if (store.get().settings.systemProxy) {
-            try { await setSystemProxy(true, { port: mixedPortNow() }); } catch (_) {}
-          }
-          return { ok: false, error: '重写引擎：' + (r.error || '启动失败') };
-        }
-        const port = effectiveProxyPort();
-        if (!store.get().settings.systemProxy) {
-          const sp = await setSystemProxy(true, { port });
-          if (sp.ok) { store.update((d) => { d.settings.systemProxy = true; }); proxyChange = 'on'; }
+    if (changeRewrite) {
+      if (next.rewriteEnabled) {
+        const r = await startRewrite(moveListener ? !proxyChange : prev.rewriteEnabled && !prev.systemProxy);
+        if (!r.ok) { broadcastState(); await broadcastRewrite(); return r; }
+        proxyChange = r.proxyChange;
+      } else if (!store.get().settings.tunEnabled) {
+        // 释放并停监听后再交回 TUN；和同一批其他设置一起应用一次。
+        if (await isElevated()) {
+          store.update((d) => { d.settings.tunEnabled = true; });
+          tunAutoEnabled = true;
         } else {
-          await setSystemProxy(true, { port });
+          tunNeedsAdminFlag = true;
         }
-      } else {
-        // 关重写 → 关闭系统代理，交回 TUN。顺序：
-        //   1) 先关系统代理（此刻 8890 还在监听，不会出现指向死端口的窗口）
-        //   2) 停重写引擎
-        //   3) TUN 未启用就自动开启 —— 放在最后，因为改 TUN 要重启内核，
-        //      此时系统代理已经关掉，重启期间的请求走直连，不会弹出"代理错误"。
-        let proxyOff = false;
-        if (store.get().settings.systemProxy) {
-          const sp = await setSystemProxy(false, { port: mixedPortNow() });
-          if (sp.ok) { store.update((d) => { d.settings.systemProxy = false; }); proxyOff = true; }
-        }
-        const r = await rewrite.stop();
-        if (!r.ok) return { ok: false, error: '重写引擎：' + (r.error || '停止失败') };
-        if (proxyOff) proxyChange = 'off';
-
-        let tunAuto = false, tunNeedsAdmin = false;
-        if (!store.get().settings.tunEnabled) {
-          const elevated = await isElevated();
-          if (elevated) {
-            store.update((d) => { d.settings.tunEnabled = true; });
-            prev.tunEnabled = true;                       // 避免末尾 needRestart 再重复 apply 一次
-            if (core.snapshot().running) {
-              const applied = await core.apply();
-              if (applied && applied.reloaded === false) { await core.restart(); refreshApi(); }
-            }
-            tunAuto = true;
-          } else {
-            tunNeedsAdmin = true;
-          }
-        }
-        if (tunAuto) tunAutoEnabled = true;
-        if (tunNeedsAdmin) tunNeedsAdminFlag = true;
       }
       await broadcastRewrite();
       broadcastState();
@@ -231,8 +275,9 @@ function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp,
     const needRestart = ['mixedPort', 'controllerPort', 'secret', 'mode', 'logLevel', 'allowLan', 'ipv6', 'tunEnabled', 'tunStack', 'strictRoute', 'dns', 'unifiedDelay', 'findProcessMode']
       .some((k) => JSON.stringify(prev[k]) !== JSON.stringify(store.get().settings[k]));
     if (needRestart && core.snapshot().running) {
-      const r = await core.apply();
-      return { ok: true, applied: r, proxyChange, tunAutoEnabled, tunNeedsAdmin: tunNeedsAdminFlag };
+      const r = await applySettings(prev.tunEnabled, prev.tunEnabled !== store.get().settings.tunEnabled);
+      if (!r.ok) return { ...r, proxyChange };
+      return { ...r, proxyChange, tunAutoEnabled, tunNeedsAdmin: tunNeedsAdminFlag };
     }
     return { ok: true, proxyChange, tunAutoEnabled, tunNeedsAdmin: tunNeedsAdminFlag };
   });
@@ -296,27 +341,58 @@ function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp,
   });
 
   /* ---------------- 订阅 ---------------- */
-  const applySub = async (id, { force = false } = {}) => {
+  // store.update 会克隆整个状态，不能用订阅对象身份或毫秒时间判定先后。
+  // 改址与旧地址刷新分开排序；改址提交时换代，A → B → A 也不会接收旧请求。
+  const subVersions = new Map();
+  let requestSeq = 0;
+  const versionOf = (id) => {
+    if (!subVersions.has(id)) subVersions.set(id, { save: 0, update: 0, usage: 0 });
+    return subVersions.get(id);
+  };
+  const currentSub = (id, version, url) => subVersions.get(id) === version &&
+    store.get().subscriptions.find((s) => s.id === id && s.url === url);
+  const staleSub = () => ({ ok: false, skipped: true, error: '订阅已变化或有更新的请求，已忽略旧结果' });
+  const applySub = async (id, { candidate } = {}) => {
     const sub = store.get().subscriptions.find((s) => s.id === id);
-    if (!sub) throw new Error('订阅不存在');
+    if (!sub) return { ok: false, error: '订阅不存在' };
+    const source = candidate || sub;
     const started = Date.now();
-    const res = await download(sub.url, { timeout: 25000, insecure: sub.insecure === true });
-    const usage = parseUserInfo(res.headers);
-    const parsed = parseSubscriptionText(res.text, sub.name);
-    // 机场常把账户信息伪装成节点（「剩余流量：162.84 GB」「套餐到期：2027-04-16」「永久网址…」），
-    // 这类节点一旦进配置就会变成可切换的假节点，所以先分离：节点留用，信息拿来做流量展示。
-    const info = parseInfoNodes(parsed.nodes);
-    if (!info.nodes.length) {
-      store.update((d) => {
-        const s = d.subscriptions.find((x) => x.id === id);
-        if (s) { s.lastError = parsed.warnings.join('；') || '未解析到节点'; s.lastAttemptAt = Date.now(); }
-      });
-      broadcastState();
-      return { ok: false, error: parsed.warnings.join('；') || '未解析到节点', format: parsed.format };
+    let version = versionOf(id);
+    const lane = candidate ? 'save' : 'update';
+    const seq = ++requestSeq;
+    version[lane] = seq;
+    const valid = () => version[lane] === seq && currentSub(id, version, sub.url);
+    let parsed, info, merged;
+    try {
+      const res = await download(source.url, { timeout: 25000, insecure: source.insecure === true });
+      if (!valid()) return staleSub();
+      parsed = parseSubscriptionText(res.text, source.name);
+      // 仅有账户信息而没有可用节点，也不能覆盖原订阅。
+      info = parseInfoNodes(parsed.nodes);
+      if (!info.nodes.length) throw new Error(parsed.warnings.join('；') || '未解析到节点');
+      merged = mergeUsage(parseUserInfo(res.headers), info.traffic);
+    } catch (err) {
+      if (!valid()) return staleSub();
+      if (!candidate) {
+        store.update((d) => {
+          const s = d.subscriptions.find((x) => x.id === id);
+          s.lastError = err.message;
+          s.lastAttemptAt = Date.now();
+        });
+        broadcastState();
+      }
+      return { ok: false, error: err.message, format: parsed && parsed.format };
+    }
+    const changed = source.url !== sub.url;
+    if (candidate) {
+      // 下载期间单独切换过开关，只提交候选的其他字段。
+      if (version.toggle > seq) delete candidate.enabled;
+      version = { save: seq, update: seq, usage: changed ? 0 : version.usage };
+      subVersions.set(id, version);
     }
     store.update((d) => {
       const s = d.subscriptions.find((x) => x.id === id);
-      if (!s) return;
+      if (candidate) Object.assign(s, candidate);
       s.nodes = info.nodes;
       s.format = parsed.format;
       s.updatedAt = Date.now();
@@ -325,16 +401,20 @@ function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp,
       s.nodeCount = info.nodes.length;
       s.remoteInfo = parsed.remotes || null;
       s.infoNodes = info.junk;
-      // 用量：响应头（subscription-userinfo，按实际流量算）为主，信息节点补充重置天数/到期文案；
-      // 机场不给响应头时（如一次性订阅链接）才完全依赖信息节点。
-      const merged = mergeUsage(usage, info.traffic);
-      if (merged) s.traffic = merged;
+      // 同一地址的节点刷新不能覆盖随后发起且已完成的流量查询。
+      if (changed || (merged && seq > version.usage)) {
+        s.traffic = merged || null;
+        version.usage = seq;
+      }
     });
     broadcastState();
     const applied = await core.apply();
+    const latest = currentSub(id, version, source.url);
+    if (!latest || version.update !== seq) return staleSub();
     return {
-      ok: true, format: parsed.format, nodeCount: info.nodes.length,
-      infoNodes: info.junk.length, traffic: store.get().subscriptions.find((x) => x.id === id).traffic || null,
+      ok: !!(applied && applied.ok), error: applied && applied.ok ? undefined : (applied && applied.error) || '内核配置应用失败',
+      format: parsed.format, nodeCount: info.nodes.length,
+      infoNodes: info.junk.length, traffic: latest.traffic || null,
       warnings: parsed.warnings, applied, ms: Date.now() - started
     };
   };
@@ -347,7 +427,7 @@ function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp,
     store.update((d) => {
       d.subscriptions.push({
         id, name: sanitizeProxyName(name || '订阅', '订阅'), url: String(url),
-        enabled: true, insecure: insecure === true, interval: Number(d.settings.subscriptionInterval) || 1440,
+        enabled: true, insecure: insecure === true, interval: Number(d.settings.subscriptionInterval ?? 1440),
         createdAt: Date.now(), nodes: [], nodeCount: 0
       });
     });
@@ -378,14 +458,7 @@ function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp,
   });
 
   ipcMain.handle('sub:update', async (_e, { id }) => {
-    try { return await applySub(id); } catch (err) {
-      store.update((d) => {
-        const s = d.subscriptions.find((x) => x.id === id);
-        if (s) { s.lastError = err.message; s.lastAttemptAt = Date.now(); }
-      });
-      broadcastState();
-      return { ok: false, error: err.message };
-    }
+    try { return await applySub(id); } catch (err) { return { ok: false, error: err.message }; }
   });
 
   ipcMain.handle('sub:updateAll', async () => {
@@ -407,10 +480,16 @@ function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp,
     if (!/^https?:\/\//i.test(String(sub.url || ''))) {
       return { ok: true, skipped: true, reason: '本地/内联订阅没有流量信息' };
     }
+    const version = versionOf(id);
+    const seq = ++requestSeq;
+    version.query = seq;
+    const valid = () => version.query === seq && seq >= version.usage && currentSub(id, version, sub.url);
     try {
       const res = await download(sub.url, { timeout: 15000, insecure: sub.insecure === true, headersOnly: true });
+      const latest = valid();
+      if (!latest) return staleSub();
       const usage = parseUserInfo(res.headers);
-      const cached = sub.traffic || null;
+      const cached = latest.traffic || null;
       if (!usage) {
         // 机场没给响应头（一次性订阅链接很常见）。上次更新订阅时若从信息节点读到了用量，
         // 就继续用它并标注来源，而不是直接判定「无法查询」。
@@ -429,10 +508,12 @@ function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp,
       const merged = mergeUsage(usage, supplement);
       store.update((d) => {
         const s = d.subscriptions.find((x) => x.id === id);
-        if (s) s.traffic = merged;
+        s.traffic = merged;
+        version.usage = seq;
       });
       return { ok: true, traffic: merged, text: describeUsage(merged), source: merged.source };
     } catch (err) {
+      if (!valid()) return staleSub();
       return { ok: false, error: err.message };
     }
   };
@@ -458,20 +539,22 @@ function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp,
   };
 
   ipcMain.handle('sub:remove', async (_e, { id }) => {
+    subVersions.delete(id);
     store.update((d) => { d.subscriptions = d.subscriptions.filter((s) => s.id !== id); });
     broadcastState();
-    await core.apply();
-    return { ok: true };
+    return applySettings();
   });
 
   ipcMain.handle('sub:toggle', async (_e, { id, enabled }) => {
     store.update((d) => {
       const s = d.subscriptions.find((x) => x.id === id);
-      if (s) s.enabled = !!enabled;
+      if (s) {
+        s.enabled = !!enabled;
+        versionOf(id).toggle = ++requestSeq;
+      }
     });
     broadcastState();
-    await core.apply();
-    return { ok: true };
+    return applySettings();
   });
 
   ipcMain.handle('sub:save', async (_e, { id, name, url, interval, insecure, enabled } = {}) => {
@@ -486,28 +569,23 @@ function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp,
         return { ok: false, error: '订阅地址需要是 http(s) 链接或本地文件路径' };
       }
     }
-    const mins = Number(interval == null ? (current.interval || 0) : interval);
+    const mins = Number(interval ?? current.interval ?? store.get().settings.subscriptionInterval ?? 1440);
     if (!Number.isFinite(mins) || mins < 0 || mins > 10080) return { ok: false, error: '更新间隔需要是 0-10080 分钟' };
     const urlChanged = String(current.url || '') !== nextUrl;
-    const insecureChanged = (current.insecure === true) !== (insecure === true);
-    store.update((d) => {
-      const s = d.subscriptions.find((x) => x.id === id);
-      if (!s) return;
-      s.name = sanitizeProxyName(nextName, '订阅');
-      s.url = nextUrl;
-      s.interval = mins;
-      s.insecure = insecure == null ? s.insecure === true : insecure === true;
-      if (enabled != null) s.enabled = !!enabled;
-      if (urlChanged) { s.nodes = []; s.nodeCount = 0; s.updatedAt = null; s.lastError = null; s.format = null; }
-    });
-    broadcastState();
-    // 地址或证书策略变化后需要重新拉取；只改名字/间隔则直接重建配置
-    if (urlChanged || insecureChanged) {
-      const r = await applySub(id);
-      return { ok: !!(r && r.ok), urlChanged, nodeCount: r && r.nodeCount, format: r && r.format, warnings: (r && r.warnings) || [], error: r && r.ok ? undefined : (r && r.error) };
+    const candidate = {
+      name: sanitizeProxyName(nextName, '订阅'), url: nextUrl, interval: mins,
+      insecure: insecure == null ? current.insecure === true : insecure === true
+    };
+    if (enabled != null) candidate.enabled = !!enabled;
+    if (urlChanged || candidate.insecure !== (current.insecure === true)) {
+      const r = await applySub(id, { candidate });
+      return { ok: r.ok, urlChanged, nodeCount: r.nodeCount, format: r.format, warnings: r.warnings || [], error: r.error };
     }
-    await core.apply();
-    return { ok: true, urlChanged: false };
+    versionOf(id).save = ++requestSeq;
+    store.update((d) => { Object.assign(d.subscriptions.find((x) => x.id === id), candidate); });
+    broadcastState();
+    const applied = await core.apply();
+    return { ok: applied.ok, error: applied.error, urlChanged: false };
   });
 
   ipcMain.handle('sub:preview', async (_e, { url, insecure }) => {
@@ -699,9 +777,10 @@ function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp,
         if (r) { r.mode = 'select'; r.selected = name; r.best = name; }
       });
       broadcastState();
-      const applied = await core.apply();
-      refreshApi();
-      return { ok: true, switched: 'manual', applied };
+      const result = await applySettings();
+      if (!result.ok) return result;
+      if (!result.applied.restarted) refreshApi();
+      return { ...result, switched: 'manual' };
     }
     store.update((d) => {
       const r = d.regions.find((x) => x.id === id);
@@ -813,43 +892,17 @@ function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp,
 
   /* ---------------- 重写 / MITM ---------------- */
   ipcMain.handle('rewrite:status', rewriteStatus);
-  ipcMain.handle('rewrite:start', async () => {
-    if (!store.get().settings.rewriteEnabled) store.update((d) => { d.settings.rewriteEnabled = true; });
-    const r = await rewrite.start();
-    let proxyChange = null;
-    if (!r.ok && store.get().settings.systemProxy) {
-      // 引擎没起来：把系统代理挪回混合端口，避免指着没有监听者的重写端口
-      let port;
-      try { port = Number(core.controllerCoords().mixedPort) || Number(store.get().settings.mixedPort) || 7890; }
-      catch (_) { port = Number(store.get().settings.mixedPort) || 7890; }
-      try { await setSystemProxy(true, { port }); } catch (_) {}
-    }
-    if (r.ok) {
-      if (!store.get().settings.systemProxy) {
-        const sp = await setSystemProxy(true, { port: effectiveProxyPort() });
-        if (sp.ok) { store.update((d) => { d.settings.systemProxy = true; }); proxyChange = 'on'; }
-      } else {
-        await setSystemProxy(true, { port: effectiveProxyPort() });
-      }
-    }
+  handleSwitch('rewrite:start', async () => {
+    const r = await startRewrite();
     await broadcastRewrite();
     broadcastState();
-    return { ...r, proxyChange };
+    return r;
   });
-  ipcMain.handle('rewrite:stop', async () => {
-    let proxyChange = null;
-    // 先关系统代理（此时引擎仍在监听，不会出现死端口窗口），再停引擎。
-    if (store.get().settings.systemProxy) {
-      let port;
-      try { port = Number(core.controllerCoords().mixedPort) || Number(store.get().settings.mixedPort) || 7890; }
-      catch (_) { port = Number(store.get().settings.mixedPort) || 7890; }
-      const sp = await setSystemProxy(false, { port });
-      if (sp.ok) { store.update((d) => { d.settings.systemProxy = false; }); proxyChange = 'off'; }
-    }
-    const r = await rewrite.stop();
+  handleSwitch('rewrite:stop', async () => {
+    const r = await stopRewrite();
     await broadcastRewrite();
     broadcastState();
-    return { ...r, proxyChange };
+    return r;
   });
   ipcMain.handle('rewrite:save', async (_e, { rule }) => {
     const allowed = new Set(['reject', 'redirect', 'rewrite', 'request-header', 'response-header', 'response-body']);
@@ -1032,19 +1085,20 @@ function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp,
   });
 
   /* ---------------- 内核 ---------------- */
-  ipcMain.handle('core:start', async () => { const r = await core.start(); refreshApi(); return r; });
-  ipcMain.handle('core:stop', async () => {
-    const r = await core.stop();
-    // 内核停了重写引擎就没有上游：系统代理若还指着重写端口，走系统代理的程序会全部连不上。
-    if (r && r.ok && store.get().settings.systemProxy && rewrite && rewrite.snapshot().running) {
-      try { await setSystemProxy(false, { port: store.get().settings.mixedPort }); } catch (_) {}
+  ipcMain.handle('core:start', async () => { await switchQueue; const r = await core.start(); refreshApi(); return r; });
+  handleSwitch('core:stop', async () => {
+    // 普通混合端口和重写端口都依赖内核；不能在释放失败时先断掉上游。
+    const sp = await releaseProxy();
+    if (!sp.ok) return sp;
+    if (store.get().settings.systemProxy) {
       store.update((d) => { d.settings.systemProxy = false; });
       broadcastState();
-      send('toast', { kind: 'warn', message: '内核已停止，系统代理已自动关闭（重写引擎没有上游）' });
     }
+    const r = await core.stop();
+    if (r.ok && !sp.skipped) send('toast', { kind: 'warn', message: '内核已停止，已释放系统代理' });
     return r;
   });
-  ipcMain.handle('core:restart', async () => { const r = await core.restart(); refreshApi(); return r; });
+  ipcMain.handle('core:restart', async () => { await switchQueue; const r = await core.restart(); refreshApi(); return r; });
   ipcMain.handle('core:apply', async () => { const r = await core.apply(); refreshApi(); return r; });
   ipcMain.handle('core:validate', async () => {
     const built = buildConfig(store.get());
@@ -1085,9 +1139,10 @@ function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp,
     const concurrency = Number(opts.concurrency) || Number(settings.testConcurrency) || 16;
     lastTest = { scope: opts.scope || 'all', regionId: opts.regionId || null, startedAt: Date.now(), total: names.length };
     const onProgress = (ev) => {
-      send('test', ev);
+      send('test', ev.type === 'start' ? { ...ev, scope: opts.scope || 'all', regionId: opts.regionId ?? null } : ev);
       if (ev.type === 'done') {
         lastTest = { ...lastTest, finishedAt: Date.now(), okCount: ev.okCount, failCount: ev.failCount, fastest: ev.fastest, results: ev.results };
+        if (ev.cancelled) return;
         if (opts.scope === 'region' && ev.fastest) {
           store.update((d) => {
             const r = d.regions.find((x) => x.id === opts.regionId);
@@ -1150,30 +1205,25 @@ function registerIpc({ store, core, rewrite, ca, getWindow, showWindow, quitApp,
   });
 
   /* ---------------- 网络接管 ---------------- */
-  ipcMain.handle('net:systemProxy', async (_e, { enable }) => {
+  handleSwitch('net:systemProxy', async (_e, { enable }) => {
     const port = effectiveProxyPort();
     const r = await setSystemProxy(!!enable, { port });
-    // 写注册表失败就不要把 settings 也改成"已接管"，否则界面会和真实状态打架。
-    if (r.ok) {
-      store.update((d) => { d.settings.systemProxy = !!enable; });
-      broadcastState();
-    }
-    return { ok: r.ok, state: r };
+    if (!r.ok) return { ok: false, state: r, error: r.error || '系统代理切换失败' };
+    store.update((d) => { d.settings.systemProxy = !r.skipped && !!enable; });
+    broadcastState();
+    if (r.skipped) return { ok: false, state: r, error: '系统代理已由其他程序接管，未修改' };
+    return { ok: true, state: r };
   });
 
-  ipcMain.handle('net:tun', async (_e, { enable }) => {
+  handleSwitch('net:tun', async (_e, { enable }) => {
     const elevated = await isElevated();
     if (enable && !elevated) {
       return { ok: false, error: 'TUN 模式需要管理员权限。请关闭 Wallnut 后，用「以管理员身份运行」重新启动。', needsAdmin: true };
     }
+    const previousTun = store.get().settings.tunEnabled;
     store.update((d) => { d.settings.tunEnabled = !!enable; });
     broadcastState();
-    const applied = await core.apply();
-    if (applied.reloaded === false && core.snapshot().running) {
-      await core.restart();
-      refreshApi();
-    }
-    return { ok: true, applied };
+    return applySettings(previousTun, true);
   });
 
   ipcMain.handle('net:status', async () => ({ systemProxy: await readProxyState(), elevated: await isElevated() }));
@@ -1202,7 +1252,8 @@ async function updateDueSubscriptions(store, applySub, notify) {
   if (!state.settings.autoUpdateSubs) return [];
   const due = (state.subscriptions || []).filter((s) => {
     if (!s.enabled || !s.url || !/^http/i.test(s.url)) return false;
-    const interval = (Number(s.interval) || Number(state.settings.subscriptionInterval) || 1440) * 60 * 1000;
+    const interval = Number(s.interval ?? state.settings.subscriptionInterval ?? 1440) * 60 * 1000;
+    if (!Number.isFinite(interval) || interval <= 0) return false;
     return !s.updatedAt || Date.now() - s.updatedAt > interval;
   });
   const results = [];

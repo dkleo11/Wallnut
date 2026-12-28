@@ -25,14 +25,15 @@ class SpeedTestRunner {
    */
   async run({ names, url, timeout = 5000, concurrency = 16, onProgress = () => {} }) {
     if (this.running) throw new Error('已有测速任务进行中');
-    this.running = true;
-    this.cancelled = false;
     const results = [];
     const total = names.length;
     let index = 0;
     let done = 0;
 
-    onProgress({ type: 'start', total, url, timeout, concurrency });
+    // 广播不阻塞测速；无论同步抛错还是异步拒绝，都不影响任务及其返回值。
+    const notify = async (ev) => {
+      try { await onProgress(ev); } catch (_) { /* IPC 接收端可能已关闭 */ }
+    };
 
     const worker = async () => {
       while (index < total) {
@@ -49,16 +50,17 @@ class SpeedTestRunner {
         if (this.cancelled) return;
         results.push(res);
         done += 1;
-        try { onProgress({ type: 'result', ...res, done, total }); } catch (_) { /* 进度回调失败不应中断测速 */ }
+        notify({ type: 'result', ...res, done, total });
       }
     };
 
-    const pool = Array.from({ length: Math.max(1, Math.min(concurrency, total || 1)) }, worker);
+    this.running = true;
+    this.cancelled = false;
     try {
+      notify({ type: 'start', total, url, timeout, concurrency });
+      const pool = Array.from({ length: Math.max(1, Math.min(concurrency, total || 1)) }, worker);
       await Promise.all(pool);
     } finally {
-      // 必须复位：onProgress 回调里一旦抛错（它要走 IPC 广播），
-      // 原来会让 running 永久保持 true，之后所有测速都报「已有任务进行中」。
       this.running = false;
     }
 
@@ -75,7 +77,7 @@ class SpeedTestRunner {
       avg: ok.length ? Math.round(ok.reduce((a, b) => a + b.delay, 0) / ok.length) : null,
       results: [...ok, ...failed]
     };
-    onProgress(summary);
+    notify(summary);
     return summary;
   }
 }

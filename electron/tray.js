@@ -6,7 +6,7 @@ const paths = require('./paths');
 const autostart = require('./autostart');
 const { notify } = require('./notify');
 const { tr } = require('./i18n');
-const { setSystemProxy } = require('./net/system-proxy');
+const { releaseSystemProxy } = require('./net/system-proxy');
 const { ControllerApi } = require('./core/api');
 
 const MODE_LABEL = { rule: '规则分流', global: '全部代理', direct: '全部直连' };
@@ -165,14 +165,22 @@ class TrayManager {
 
   async toggleCore() {
     if (this.core.snapshot().running) {
-      await this.core.stop();
-      // 内核停了重写就没有上游：系统代理还指着重写端口的话，走系统代理的程序会全部连不上。
-      if (this.store.get().settings.systemProxy && this.rewrite && this.rewrite.snapshot().running) {
-        try { await setSystemProxy(false, { port: this.store.get().settings.mixedPort }); } catch (_) {}
+      let r;
+      try { r = await releaseSystemProxy(); }
+      catch (err) { r = { ok: false, error: err.message }; }
+      if (!r.ok) {
+        notify({ title: 'Wallnut', body: '系统代理释放失败，已取消停止内核：' + (r.error || '未知错误') });
+        return;
+      }
+      if (this.store.get().settings.systemProxy) {
         this.store.update((d) => { d.settings.systemProxy = false; });
-        notify({ title: 'Wallnut', body: '内核已停止，系统代理已自动关闭（重写没有上游）' });
+      }
+      const stopped = await this.core.stop().catch((err) => ({ ok: false, error: err.message }));
+      if (!stopped.ok) {
+        notify({ title: 'Wallnut', body: '内核停止失败：' + (stopped.error || '未知错误') });
       } else {
-        notify({ title: 'Wallnut', body: '内核已停止' });
+        const body = r.skipped ? '内核已停止' : '内核已停止，已恢复原系统代理设置';
+        notify({ title: 'Wallnut', body });
       }
     } else {
       const r = await this.core.start();
@@ -199,6 +207,7 @@ class TrayManager {
   }
 
   async toggleAutostart(enable) {
+    if (process.env.WALLNUT_SMOKE === '1') return;
     const r = autostart.apply(enable);
     // 注册表写入失败时不能把 settings 标成已开启，否则界面/托盘显示「已设置」但实际不生效，
     // 重启后 autostart.sync() 又会把它改回去。ipc.js 的 app:autostart 就是这么处理的。

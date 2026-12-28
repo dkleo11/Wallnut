@@ -245,12 +245,14 @@ export function wireEvents() {
 
   window.wallnut.on('test', (ev) => {
     if (ev.type === 'start') {
+      testSequence += 1;
       set({ test: { scope: ev.scope, regionId: ev.regionId, total: ev.total, done: 0, results: [], running: true, startedAt: Date.now() } });
     } else if (ev.type === 'result') {
-      const t = S.test || { results: [], total: ev.total };
-      set({ test: { ...t, done: ev.done, total: ev.total, running: true, results: [...(t.results || []), { name: ev.name, delay: ev.delay, ok: ev.ok, error: ev.error }] } });
+      const t = S.test;
+      if (!t?.running) return;
+      set({ test: { ...t, done: ev.done, total: ev.total, results: [...t.results, { name: ev.name, delay: ev.delay, ok: ev.ok, error: ev.error }] } });
     } else if (ev.type === 'done') {
-      set({ test: { ...(S.test || {}), running: false, summary: ev, results: ev.results || (S.test && S.test.results) || [] } });
+      finishTest(ev);
     }
   });
 
@@ -271,23 +273,35 @@ export async function saveSettings(patch, opts) {
 
 export const testUrl = () => (S.state && S.state.settings.testUrl) || 'https://www.gstatic.com/generate_204';
 
-export async function runRegionTest(regionId, names) {
+let testSequence = 0;
+
+function finishTest(summary) {
+  const t = S.test || {};
+  const results = summary.results || t.results || [];
+  set({ test: { ...t, total: summary.total ?? t.total, done: summary.done ?? results.length,
+    running: false, cancelled: !!summary.cancelled, summary, results } });
+}
+
+async function startTest(opts) {
   if (!S.core.running) return toast('内核未运行，请先在首页连接', 'error');
-  const r = await call('test:start', { scope: 'region', regionId, names, url: testUrl() });
-  if (r && r.ok) set({ test: { scope: 'region', regionId, total: names ? names.length : 0, done: 0, results: [], running: true } });
+  const expected = testSequence + 1;
+  const r = await call('test:start', { ...opts, url: testUrl() });
+  // 只有 start 事件初始化任务。若 done 广播失败，回执仅可收尾本轮，不能覆盖下一轮。
+  if (r?.ok && r.summary && S.test?.running && testSequence === expected) finishTest(r.summary);
   return r;
+}
+
+export async function runRegionTest(regionId, names) {
+  return startTest({ scope: 'region', regionId, names });
 }
 
 export async function runAllTest() {
-  if (!S.core.running) return toast('内核未运行，请先在首页连接', 'error');
-  const r = await call('test:start', { scope: 'all', url: testUrl() });
-  if (r && r.ok) set({ test: { scope: 'all', total: S.nodes.length, done: 0, results: [], running: true } });
-  return r;
+  return startTest({ scope: 'all' });
 }
 
 export async function cancelTest() {
+  // cancel 回执只表示请求已收到；等待 done 保留已完成的进度与结果。
   await call('test:cancel');
-  if (S.test) set({ test: { ...S.test, running: false } });
 }
 
 export async function applyFastest(region, name) {

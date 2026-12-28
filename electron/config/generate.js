@@ -191,6 +191,13 @@ function buildConfig(state, ports) {
 
   /* ---------- 主策略组 ---------- */
   const mainMembers = [...regionGroups, ...customGroups, 'DIRECT'];
+  // 面板可直接选节点。保留原首选项和巡检候选顺序，只在 DIRECT 后追加实际配置中的节点。
+  const seen = new Set([mainName, ...mainMembers]);
+  for (const { name } of nodes) {
+    if (!name.trim() || isReservedName(name) || seen.has(name)) continue;
+    seen.add(name);
+    mainMembers.push(name);
+  }
   groups.push({ name: mainName, type: 'select', proxies: mainMembers });
 
   /* ---------- 规则 ---------- */

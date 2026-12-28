@@ -291,7 +291,8 @@ export default function Groups() {
     if (S.test && S.test.running) return toast('已有测速任务进行中', 'info');
     setGlobalTesting(true);
     try {
-      const result = await call('test:start', { scope: 'all', url: (S.state.settings && S.state.settings.testUrl) || 'https://www.gstatic.com/generate_204' });
+      const result = await runAllTest();
+      if (result?.summary?.cancelled) return;
       const fastest = result && result.ok && result.summary && result.summary.fastest;
       if (!fastest) return toast('没有节点测速成功，未更改当前策略', 'error', 5000);
       const region = S.regions.find((r) => (r.nodes || []).includes(fastest.name));
